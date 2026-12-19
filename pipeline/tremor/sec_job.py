@@ -20,18 +20,37 @@ def run_sec() -> dict:
     known = {r["accession_number"] for r in db.select("sec_filings", "accession_number")}
     since = date.today() - timedelta(days=FIRST_RUN_DAYS)
 
-    new_filings, trades, errors = [], [], 0
+    # The same filing can be listed under two tracked companies (a Form 4 appears under the issuer AND an
+    # insider that is itself a company, e.g. Gilead reporting its Arcus shares): gather copies, keep one.
+    by_acc: dict[str, list[dict]] = {}
+    errors = 0
     for c in companies:
         try:
             for f in sec.recent_filings(c, since):
-                if f["accession_number"] in known:
-                    continue
-                if f["form"] in {"4", "4/A"}:
-                    trades += sec.insider_trades(f)
-                new_filings.append(f)
+                if f["accession_number"] not in known:
+                    by_acc.setdefault(f["accession_number"], []).append(f)
         except Exception as err:  # one company's bad data shouldn't stop the rest
             errors += 1
             print(f"    {c['ticker']}: {err}")
+
+    new_filings, trades = [], []
+    for copies in by_acc.values():
+        f = copies[0]
+        if f["form"] in {"4", "4/A"}:
+            try:
+                xml = sec.form4_xml(f)
+                issuer = sec.form4_issuer_cik(xml)
+                f = sec.pick_filing(copies, issuer)
+                # Trades count only for the company whose shares changed hands. A Form 4 a tracked company filed
+                # about ANOTHER company's shares (Sanofi buying into a partner) is kept as a filing, without trades.
+                if issuer is None or issuer == f["_cik"]:
+                    trades += sec.insider_trades(f, xml)
+            except Exception as err:  # leave it out: the next run tries again
+                errors += 1
+                print(f"    {f['ticker']} {f['accession_number']}: {err}")
+                continue
+        new_filings.append(f)
+    trades = list({(t["accession_number"], t["line_number"]): t for t in trades}.values())
 
     rows = [{k: v for k, v in f.items() if not k.startswith("_")} for f in new_filings]
     db.upsert("sec_filings", rows, on_conflict="accession_number")

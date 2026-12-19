@@ -138,16 +138,34 @@ def parse_form4(xml_text: str) -> list[dict]:
     return rows
 
 
-def insider_trades(filing: dict) -> list[dict]:
-    """Download and parse one Form 4 filing."""
+def form4_xml(filing: dict) -> str:
+    """Download one Form 4's XML."""
     acc = filing["accession_number"].replace("-", "")
     base = f"https://www.sec.gov/Archives/edgar/data/{filing['_cik']}/{acc}"
     try:
-        xml_text = get_text(f"{base}/{filing['_raw_doc']}")
+        return get_text(f"{base}/{filing['_raw_doc']}")
     except Exception:
         # Filenames vary: fall back to reading the filing's index to find the XML
         index = get_json(f"{base}/index.json")
         name = next(i["name"] for i in index["directory"]["item"] if i["name"].endswith(".xml"))
-        xml_text = get_text(f"{base}/{name}")
+        return get_text(f"{base}/{name}")
+
+
+def form4_issuer_cik(xml_text: str) -> int | None:
+    """The company whose shares were traded. A Form 4 is listed under BOTH the issuer and the insider who
+    filed it, so when the insider is itself a tracked company (Gilead reporting its Arcus shares) the same
+    filing shows up twice; the issuer is the one it belongs to."""
+    cik = _text(ET.fromstring(xml_text), "issuer/issuerCik")
+    return int(cik) if cik and cik.isdigit() else None
+
+
+def pick_filing(copies: list[dict], issuer_cik: int | None) -> dict:
+    """One filing listed under several tracked companies: keep the issuer's copy (else the first)."""
+    return next((f for f in copies if f["_cik"] == issuer_cik), copies[0])
+
+
+def insider_trades(filing: dict, xml_text: str | None = None) -> list[dict]:
+    """Download (unless given) and parse one Form 4 filing."""
+    xml_text = xml_text or form4_xml(filing)
     return [{**row, "accession_number": filing["accession_number"], "ticker": filing["ticker"],
              "url": filing["url"]} for row in parse_form4(xml_text)]
